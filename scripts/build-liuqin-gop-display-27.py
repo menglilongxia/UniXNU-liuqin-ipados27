@@ -853,6 +853,81 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      USB_OUT / 'QcomDwc3.o', usb_late])
 input_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o']
 
+# macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of IONetworkingFamily.
+if MACOS:
+    ETH_OUT = board_dir / 'ethernet'
+    ETH_OUT.mkdir(parents=True, exist_ok=True)
+    eth_abi = json.loads(Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json').read_text())
+    require(eth_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Ethernet fixture of the same collection')
+    macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    ionet = ROOT / '.cache/IONetworkingFamily-188'
+    if not (ionet / 'IONetworkController.h').is_file():
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                        'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+    ionet_include = ETH_OUT / 'include/IOKit'
+    ionet_include.mkdir(parents=True, exist_ok=True)
+    if not (ionet_include / 'network').exists():
+        (ionet_include / 'network').symlink_to(ionet)
+    compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
+                ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                 f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
+    eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
+    eth_found = object_symbols(eth_raw)
+    eth_pure = int(eth_abi['pure_target'], 16)
+    eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
+    family = tuple(f'{len(c)}{c}' for c in ('IONetworkController', 'IOEthernetController', 'IONetworkMedium', 'IONetworkInterface',
+                                           'IOEthernetInterface', 'IOOutputQueue'))
+    eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
+
+    def family_vtable(cls, base, slots):
+        vt = f'__ZTV{len(cls)}{cls}'
+        own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
+        entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+        require(all(entries[:len(slots)]) and not entries[len(slots)], f'{vt}: exactly the {len(slots)} {base} entries')
+        override_slot = {}
+        for i, (name, word) in enumerate(entries[:len(slots)]):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+                    f'{vt} slot {i} ({name}) signed with the original diversity {slots[i][1]:#x}')
+            if name.startswith(own):
+                override_slot[name[len(own[0]) if name.startswith(own[0]) else len(own[1]):]] = i
+            elif any(c in name for c in family):
+                require(slots[i][0] != eth_pure, f'{vt} slot {i}: the abstract original slot is implemented')
+                require(eth_bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                        f'{vt} slot {i} ({name}) is the original entry')
+            else:
+                require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within the IOService slots')
+        for name in sorted(eth_used - set(eth_bindings)):
+            tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}') if name.startswith(q)), None)
+            if tail in override_slot:
+                eth_bindings[name] = slots[override_slot[tail]][0] + slide
+        eth_used.update(e[0] for e in entries[:len(slots)] if not e[0].startswith(own) and any(c in e[0] for c in family))
+        return vt
+
+    eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+    interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
+    eth_vt = family_vtable('ShengEthernet', 'IOEthernetController', eth_slots)
+    interface_vt = family_vtable('ShengWifiInterface', 'IOEthernetInterface', interface_slots)
+    for name in sorted(eth_used - set(eth_bindings)):
+        require(False, f'{name}: bound to the collection')
+    eth_text, eth_addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(eth_used):
+        va = eth_bindings[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            eth_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            eth_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            eth_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (ETH_OUT / 'eth-bindings.S').write_text(eth_text)
+    (ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
+    for stem in ('eth-bindings', 'eth-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / (stem + '.S'), '-o', ETH_OUT / (stem + '.o')])
+    eth_late = ETH_OUT / 'ShengEthernet.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengEthernet.cpp',
+         ETH_OUT / 'ShengEthernet.o', eth_late])
+    input_objects += [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+    print(f'Ethernet ({BUILD}): {len(eth_used)} original bindings, {eth_vt} matches {len(eth_slots)} diversities, {interface_vt} matches {len(interface_slots)}')
+
 # SoftwareAES (IOAESAccelerator): AppleImage4 starts on /defaults and waits without limit for an
 # IOAESAccelerator service, holding IOKit busy and delaying configd/en0/SpringBoard by 240 seconds.
 aes_abi_path = DEVICE / f'scripts/software-aes-{BUILD}.json'

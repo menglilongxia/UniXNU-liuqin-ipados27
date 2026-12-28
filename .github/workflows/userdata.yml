@@ -1,6 +1,6 @@
 name: macOS userdata image (liuqin)
 
-# Builds the raw SHNGROOT userdata image (iPadOS 27.0.1 24A446 OS + SystemOS)
+# Builds the raw SHNGROOT userdata image (macOS 27.3 26C5035r OS + SystemOS + App)
 # for the Xiaomi Pad 6 Pro (liuqin) userdata partition using macOS /usr/bin/aea.
 
 on:
@@ -89,7 +89,7 @@ jobs:
       - name: Resolve configuration
         working-directory: UniXNU
         run: |
-          ./unixnu defconfig liuqin_ipados27_defconfig -D ../device
+          ./unixnu defconfig liuqin_macos_defconfig -D ../device
           ./unixnu fetch -D ../device
           ./unixnu status --json -D ../device | tee "$RUNNER_TEMP/status.json"
 
@@ -108,21 +108,24 @@ jobs:
           IMAGE=$(find out/liuqin -path '*/userdata/userdata-root.img' | head -1)
           test -n "$IMAGE" || { echo "::error::no userdata-root.img"; exit 1; }
           DIR=$(dirname "$IMAGE")
-          mkdir -p "$DIR/parts/aa" "$DIR/parts/ab"
+          mkdir -p "$DIR/parts/aa" "$DIR/parts/ab" "$DIR/parts/ac"
           split -b 1900m -d -a 2 "$IMAGE" "$DIR/parts/chunk-"
           i=0
           for part in "$DIR"/parts/chunk-*; do
-            if [ $i -lt 4 ]; then mv "$part" "$DIR/parts/aa/"; else mv "$part" "$DIR/parts/ab/"; fi
+            if [ $i -lt 4 ]; then mv "$part" "$DIR/parts/aa/"
+            elif [ $i -lt 8 ]; then mv "$part" "$DIR/parts/ab/"
+            else mv "$part" "$DIR/parts/ac/"
+            fi
             i=$((i + 1))
           done
           cp "$DIR/userdata-root.json" "$DIR/parts/aa/" 2>/dev/null || true
-          ls -lh "$DIR/parts/aa" "$DIR/parts/ab"
-          shasum -a 256 "$DIR"/parts/aa/* "$DIR"/parts/ab/* | tee "$DIR/parts/aa/SHA256SUMS.txt"
+          ls -lh "$DIR/parts/aa" "$DIR/parts/ab" "$DIR/parts/ac"
+          shasum -a 256 "$DIR"/parts/aa/* "$DIR"/parts/ab/* "$DIR"/parts/ac/* 2>/dev/null | tee "$DIR/parts/aa/SHA256SUMS.txt"
 
       - name: Upload userdata chunks A
         uses: actions/upload-artifact@v4
         with:
-          name: liuqin-userdata-aa
+          name: liuqin-macos27-userdata-aa
           path: UniXNU/out/liuqin/*/*/userdata/parts/aa/*
           if-no-files-found: error
           retention-days: 3
@@ -130,8 +133,16 @@ jobs:
       - name: Upload userdata chunks B
         uses: actions/upload-artifact@v4
         with:
-          name: liuqin-userdata-ab
+          name: liuqin-macos27-userdata-ab
           path: UniXNU/out/liuqin/*/*/userdata/parts/ab/*
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Upload userdata chunks C
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-macos27-userdata-ac
+          path: UniXNU/out/liuqin/*/*/userdata/parts/ac/*
           if-no-files-found: warn
           retention-days: 3
 

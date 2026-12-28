@@ -171,6 +171,9 @@ jobs:
         run: |
           if [ ! -f build/liuqin-data.dbr ]; then
             os_image=$(./unixnu ipsw fetch OS -D ../device | tail -1)
+            if [[ "$os_image" == *.aea ]]; then
+              os_image=$(python3 -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(Path(sys.argv[1])))" "$os_image" | tail -1)
+            fi
             sudo python3 scripts/make-macos-data-seed.py "$os_image" build/liuqin-data.dbr \
               --gib 430 --volume-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46
             sudo chown -R "$(id -u):$(id -g)" build/liuqin-data.dbr*
